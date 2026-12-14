@@ -1,0 +1,116 @@
+// Clean Paws - Collar Demo (ESP32 + MPU-6050 + buzzer)
+// Shows the detected movement live in Serial Monitor (115200 baud)
+// and beeps when a potty posture (squat) is held for 2 seconds.
+//
+//   Pins for our board:
+//   ESP32 Dev board (classic): SDA 21, SCL 22, BUZZER 25
+//   ESP32-S3 DevKit:           SDA 8,  SCL 9,  BUZZER 4
+//   XIAO ESP32-C3:             SDA 6,  SCL 7,  BUZZER 5  (labeled D4, D5, D3)
+const int SDA_PIN    = 21;
+const int SCL_PIN    = 22;
+const int BUZZER_PIN = 25;
+
+#include <Wire.h>
+#include <math.h>
+
+const uint8_t MPU_ADDR = 0x68;
+
+// Thresholds (based on our test averages - tune if needed)
+const float GYRO_TURN    = 55.0;  // deg/s  -> turning / circling
+const float MOVE_WALK    = 0.10;  // g      -> walking (shaking above 1 g)
+const float MOVE_STILL   = 0.03;  // g      -> basically not moving
+const float GYRO_STILL   = 8.0;   // deg/s
+const float SQUAT_TILT   = 25.0;  // degrees of tilt from standing = squat
+const unsigned long SQUAT_HOLD_MS = 2000;
+
+float baseX, baseY, baseZ;        // "standing" gravity direction
+unsigned long squatStart = 0;
+bool beeped = false;
+
+void readMPU(float &ax, float &ay, float &az, float &gx, float &gy, float &gz) {
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(0x3B);
+  Wire.endTransmission(false);
+  Wire.requestFrom(MPU_ADDR, (uint8_t)14);
+  int16_t r[7];
+  for (int i = 0; i < 7; i++) r[i] = (Wire.read() << 8) | Wire.read();
+  ax = r[0] / 16384.0; ay = r[1] / 16384.0; az = r[2] / 16384.0;   // g
+  gx = r[4] / 131.0;   gy = r[5] / 131.0;   gz = r[6] / 131.0;     // deg/s
+}
+
+void beep(int ms) {
+  digitalWrite(BUZZER_PIN, HIGH); delay(ms); digitalWrite(BUZZER_PIN, LOW);
+}
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(BUZZER_PIN, OUTPUT);
+  Wire.begin(SDA_PIN, SCL_PIN);
+
+  // Wake up MPU-6050
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(0x6B); Wire.write(0x00);
+  Wire.endTransmission();
+  delay(500);
+
+  // Calibrate "standing" position: hold the collar still and upright
+  Serial.println("Calibrating... keep the collar still and upright");
+  float sx = 0, sy = 0, sz = 0, ax, ay, az, gx, gy, gz;
+  for (int i = 0; i < 100; i++) {
+    readMPU(ax, ay, az, gx, gy, gz);
+    sx += ax; sy += ay; sz += az;
+    delay(10);
+  }
+  float n = sqrt(sx * sx + sy * sy + sz * sz);
+  baseX = sx / n; baseY = sy / n; baseZ = sz / n;
+  beep(100);
+  Serial.println("Ready!");
+}
+
+void loop() {
+  // Average 25 samples (~0.5 s) so one bump doesn't change the state
+  float moveSum = 0, gyroSum = 0, tx = 0, ty = 0, tz = 0;
+  float ax, ay, az, gx, gy, gz;
+  for (int i = 0; i < 25; i++) {
+    readMPU(ax, ay, az, gx, gy, gz);
+    float mag = sqrt(ax * ax + ay * ay + az * az);
+    moveSum += fabs(mag - 1.0);                      // shaking beyond gravity
+    gyroSum += sqrt(gx * gx + gy * gy + gz * gz);    // how fast it's rotating
+    tx += ax; ty += ay; tz += az;
+    delay(20);
+  }
+  float move = moveSum / 25.0;
+  float gyro = gyroSum / 25.0;
+
+  // Tilt angle between now and the calibrated standing position
+  float n = sqrt(tx * tx + ty * ty + tz * tz);
+  float dot = (tx * baseX + ty * baseY + tz * baseZ) / n;
+  dot = constrain(dot, -1.0, 1.0);
+  float tilt = acos(dot) * 180.0 / PI;
+
+  // Decide the state
+  String state;
+  if (gyro > GYRO_TURN)                                  state = "TURNING / CIRCLING";
+  else if (move > MOVE_WALK)                             state = "WALKING";
+  else if (tilt > SQUAT_TILT)                            state = "SQUATTING (potty posture)";
+  else if (move < MOVE_STILL && gyro < GYRO_STILL)       state = "STATIONARY";
+  else                                                   state = "MOVING SLIGHTLY";
+
+  // Squat held long enough -> potty event -> beep once
+  if (state.startsWith("SQUATTING")) {
+    if (squatStart == 0) squatStart = millis();
+    if (!beeped && millis() - squatStart >= SQUAT_HOLD_MS) {
+      Serial.println(">>> POTTY POSTURE DETECTED - BUZZER CUE <<<");
+      beep(150); delay(100); beep(150);
+      beeped = true;
+    }
+  } else {
+    squatStart = 0;
+    beeped = false;
+  }
+
+  Serial.print(state);
+  Serial.print("  |  move: ");  Serial.print(move, 2);  Serial.print(" g");
+  Serial.print("  gyro: ");     Serial.print(gyro, 0);  Serial.print(" deg/s");
+  Serial.print("  tilt: ");     Serial.print(tilt, 0);  Serial.println(" deg");
+}
